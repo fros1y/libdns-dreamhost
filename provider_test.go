@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +15,9 @@ import (
 
 	"github.com/libdns/libdns"
 )
+
+// uuidRe is the shape DreamHost API v1 requires for Idempotency-Key.
+var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 // mockAPI stands in for the DreamHost API v1: writes are async (202 + task),
 // reads reflect the stored zone, and the auth header must be a bearer token.
@@ -87,6 +91,16 @@ func (m *mockAPI) handleDNS(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls = append(m.calls, r.Method+" "+r.URL.Path)
+
+	// v1 insists on an RFC 4122 UUID for writes:
+	// {"code":"invalid_format","field":"Idempotency-Key","message":"Must be a valid UUID."}
+	if r.Method == http.MethodPost || r.Method == http.MethodDelete {
+		if key := r.Header.Get("Idempotency-Key"); key != "" && !uuidRe.MatchString(key) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"code":"invalid_format","message":"Invalid request parameters.","details":[{"code":"invalid_format","field":"Idempotency-Key","message":"Must be a valid UUID."}]}`))
+			return
+		}
+	}
 
 	switch r.Method {
 	case http.MethodGet:
@@ -462,4 +476,53 @@ func parseAddr(t *testing.T, s string) netip.Addr {
 		t.Fatalf("ParseAddr(%q): %v", s, err)
 	}
 	return addr
+}
+
+func TestIdempotencyKeysAreUUIDs(t *testing.T) {
+	m := newMockAPI(t, "galese.net")
+	p, srv := testProvider(m)
+	defer srv.Close()
+
+	if _, err := p.AppendRecords(context.Background(), "galese.net", []libdns.Record{
+		txt("_acme-challenge", "token"),
+	}); err != nil {
+		t.Fatalf("AppendRecords: %v (the mock rejects a non-UUID Idempotency-Key)", err)
+	}
+	if _, err := p.DeleteRecords(context.Background(), "galese.net", []libdns.Record{
+		txt("_acme-challenge", "token"),
+	}); err != nil {
+		t.Fatalf("DeleteRecords: %v", err)
+	}
+	keys := m.seenKeys
+	if len(keys) != 2 {
+		t.Fatalf("saw %d idempotency keys, want 2", len(keys))
+	}
+	for i, key := range keys {
+		if !uuidRe.MatchString(key) {
+			t.Errorf("key %d = %q, want an RFC 4122 UUID", i, key)
+		}
+	}
+	if keys[0] == keys[1] {
+		t.Errorf("distinct writes reused the same idempotency key: %q", keys[0])
+	}
+}
+
+// Caddy hands over the zone fully-qualified ("galese.net."); the mock only
+// serves the registered domain, so this fails if the dot is not normalised.
+func TestZoneAcceptedWithTrailingDot(t *testing.T) {
+	m := newMockAPI(t, "galese.net")
+	p, srv := testProvider(m)
+	defer srv.Close()
+
+	if _, err := p.AppendRecords(context.Background(), "galese.net.", []libdns.Record{
+		txt("_acme-challenge", "token"),
+	}); err != nil {
+		t.Fatalf("AppendRecords(zone=\"galese.net.\"): %v", err)
+	}
+	if got := m.snapshot(); len(got) != 1 || got[0].Name != "_acme-challenge" {
+		t.Errorf("zone = %+v", got)
+	}
+	if _, err := p.GetRecords(context.Background(), "galese.net."); err != nil {
+		t.Errorf("GetRecords(zone=\"galese.net.\"): %v", err)
+	}
 }

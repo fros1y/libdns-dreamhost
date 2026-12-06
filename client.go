@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	crand "crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -118,13 +117,19 @@ func (e apiError) Error() string {
 	return s
 }
 
+// dnsURL builds /v1/dns/{domain}. Caddy hands the zone over fully-qualified
+// ("galese.net."), while DreamHost keys records by the registered domain
+// without the trailing dot, so normalise before escaping.
+func (c *client) dnsURL(zone string) string {
+	return c.baseURL + "/dns/" + url.PathEscape(strings.TrimSuffix(strings.TrimSpace(zone), "."))
+}
+
 // listRecords returns the records of one zone, optionally filtered.
 func (c *client) listRecords(ctx context.Context, zone string) ([]apiRecord, error) {
-	endpoint := c.baseURL + "/dns/" + url.PathEscape(zone)
 	var out struct {
 		Data []apiRecord `json:"data"`
 	}
-	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, "", &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, c.dnsURL(zone), nil, "", &out); err != nil {
 		return nil, err
 	}
 	return out.Data, nil
@@ -133,9 +138,8 @@ func (c *client) listRecords(ctx context.Context, zone string) ([]apiRecord, err
 // createRecords submits records and waits for DreamHost's async task to finish.
 func (c *client) createRecords(ctx context.Context, zone string, recs []apiRecordInput) error {
 	body := map[string]any{"records": recs}
-	endpoint := c.baseURL + "/dns/" + url.PathEscape(zone)
 	var task apiTask
-	if err := c.doJSON(ctx, http.MethodPost, endpoint, body, idempotencyKey(), &task); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, c.dnsURL(zone), body, idempotencyKey(), &task); err != nil {
 		return err
 	}
 	return c.awaitTask(ctx, task)
@@ -143,7 +147,7 @@ func (c *client) createRecords(ctx context.Context, zone string, recs []apiRecor
 
 // deleteRecords removes records and waits for the async task to finish.
 func (c *client) deleteRecords(ctx context.Context, zone string, recs []apiRecordDelete) error {
-	endpoint := c.baseURL + "/dns/" + url.PathEscape(zone)
+	endpoint := c.dnsURL(zone)
 	if len(recs) == 1 {
 		var task apiTask
 		if err := c.doJSON(ctx, http.MethodDelete, endpoint, map[string]any{"record": recs[0]}, idempotencyKey(), &task); err != nil {
@@ -297,13 +301,17 @@ func (e retryAfterError) Error() string { return e.err.Error() }
 func (e retryAfterError) Unwrap() error { return e.err }
 
 // idempotencyKey gives a write operation a stable key across retries, which
-// the DreamHost API uses to avoid applying the same change twice.
+// the DreamHost API uses to avoid applying the same change twice. v1 requires
+// an RFC 4122 UUID here: a hex string is rejected with
+// {"code":"invalid_format","field":"Idempotency-Key","message":"Must be a valid UUID."}
 func idempotencyKey() string {
 	var b [16]byte
 	if _, err := crand.Read(b[:]); err != nil {
 		return "" // the API treats a missing key as "no idempotency requested"
 	}
-	return hex.EncodeToString(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant 1
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 func retryAfter(value string) time.Duration {

@@ -1,0 +1,347 @@
+package dreamhost
+
+import (
+	"bytes"
+	"context"
+	crand "crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// defaultBaseURL is the DreamHost API v1 base. The legacy API
+// (api.dreamhost.com/<cmd>.cmd/<command>) was retired on 2026-11-22 and now
+// answers {"code":"unsupported_api_version"}; keys created for it are dead
+// too. See https://developers.dreamhost.com/
+const defaultBaseURL = "https://api.dreamhost.com/v1"
+
+const (
+	defaultAttempts     = 3
+	defaultRetryBackoff = 500 * time.Millisecond
+	defaultTaskTimeout  = 45 * time.Second
+	defaultTaskInterval = time.Second
+)
+
+// client is a minimal JSON client for the DreamHost API v1 DNS endpoints.
+type client struct {
+	apiKey     string
+	baseURL    string
+	httpClient *http.Client
+
+	attempts     int
+	retryBackoff time.Duration
+	taskTimeout  time.Duration
+	taskInterval time.Duration
+}
+
+func newClient(apiKey, baseURL string) (*client, error) {
+	if strings.TrimSpace(apiKey) == "" {
+		return nil, errors.New("dreamhost: API key is required (panel → API Keys, DNS scope: Full Access)")
+	}
+	if baseURL == "" {
+		baseURL = defaultBaseURL
+	}
+	if _, err := url.Parse(baseURL); err != nil {
+		return nil, fmt.Errorf("dreamhost: bad API base URL %q: %w", baseURL, err)
+	}
+	return &client{
+		apiKey:       strings.TrimSpace(apiKey),
+		baseURL:      strings.TrimRight(baseURL, "/"),
+		httpClient:   &http.Client{Timeout: 30 * time.Second},
+		attempts:     defaultAttempts,
+		retryBackoff: defaultRetryBackoff,
+		taskTimeout:  defaultTaskTimeout,
+		taskInterval: defaultTaskInterval,
+	}, nil
+}
+
+// apiRecord is one DNS record as the v1 API returns it.
+type apiRecord struct {
+	Name      string         `json:"name"`
+	Domain    string         `json:"domain"`
+	Type      string         `json:"type"`
+	Value     string         `json:"value"`
+	Fields    map[string]any `json:"fields"`
+	Protected bool           `json:"isProtected"`
+	ManagedBy *string        `json:"managedBy"`
+}
+
+// apiRecordInput is one record in a create/update request body.
+type apiRecordInput struct {
+	Name   string         `json:"name"`
+	Type   string         `json:"type"`
+	Fields map[string]any `json:"fields"`
+}
+
+// apiRecordDelete is the body shape the DELETE endpoint expects, which keys
+// the record by its rendered value rather than by typed fields.
+type apiRecordDelete struct {
+	Name  string `json:"name"`
+	Type  string `json:"type"`
+	Value string `json:"value"`
+}
+
+type apiTask struct {
+	TaskID      any     `json:"taskId"`
+	Status      string  `json:"status"`
+	CreatedAt   string  `json:"createdAt"`
+	CompletedAt *string `json:"completedAt"`
+}
+
+type apiError struct {
+	Code          string           `json:"code"`
+	Message       string           `json:"message"`
+	CorrelationID string           `json:"correlationId"`
+	Details       []map[string]any `json:"details"`
+}
+
+func (e apiError) Error() string {
+	msg := e.Message
+	if msg == "" {
+		msg = "no message"
+	}
+	s := fmt.Sprintf("dreamhost: %s: %s", e.Code, msg)
+	if e.CorrelationID != "" {
+		s += fmt.Sprintf(" (correlationId %s)", e.CorrelationID)
+	}
+	for _, d := range e.Details {
+		s += fmt.Sprintf(" %v", d)
+	}
+	return s
+}
+
+// listRecords returns the records of one zone, optionally filtered.
+func (c *client) listRecords(ctx context.Context, zone string) ([]apiRecord, error) {
+	endpoint := c.baseURL + "/dns/" + url.PathEscape(zone)
+	var out struct {
+		Data []apiRecord `json:"data"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, "", &out); err != nil {
+		return nil, err
+	}
+	return out.Data, nil
+}
+
+// createRecords submits records and waits for DreamHost's async task to finish.
+func (c *client) createRecords(ctx context.Context, zone string, recs []apiRecordInput) error {
+	body := map[string]any{"records": recs}
+	endpoint := c.baseURL + "/dns/" + url.PathEscape(zone)
+	var task apiTask
+	if err := c.doJSON(ctx, http.MethodPost, endpoint, body, idempotencyKey(), &task); err != nil {
+		return err
+	}
+	return c.awaitTask(ctx, task)
+}
+
+// deleteRecords removes records and waits for the async task to finish.
+func (c *client) deleteRecords(ctx context.Context, zone string, recs []apiRecordDelete) error {
+	endpoint := c.baseURL + "/dns/" + url.PathEscape(zone)
+	if len(recs) == 1 {
+		var task apiTask
+		if err := c.doJSON(ctx, http.MethodDelete, endpoint, map[string]any{"record": recs[0]}, idempotencyKey(), &task); err != nil {
+			return err
+		}
+		return c.awaitTask(ctx, task)
+	}
+	// The v1 delete endpoint takes one record per request; issue them in order.
+	for _, rec := range recs {
+		var task apiTask
+		if err := c.doJSON(ctx, http.MethodDelete, endpoint, map[string]any{"record": rec}, idempotencyKey(), &task); err != nil {
+			return err
+		}
+		if err := c.awaitTask(ctx, task); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// awaitTask polls GET /v1/tasks/{id} until the task leaves the scheduled state.
+// DNS writes are asynchronous, so a 202 alone does not mean the record exists.
+func (c *client) awaitTask(ctx context.Context, task apiTask) error {
+	if task.TaskID == nil || fmt.Sprint(task.TaskID) == "" {
+		if task.Status == "success" || task.Status == "" {
+			return nil
+		}
+		return fmt.Errorf("dreamhost: task %q with no id", task.Status)
+	}
+	id := fmt.Sprint(task.TaskID)
+	deadline := time.Now().Add(c.taskTimeout)
+	for {
+		var current apiTask
+		if err := c.doJSON(ctx, http.MethodGet, c.baseURL+"/tasks/"+url.PathEscape(id), nil, "", &current); err != nil {
+			return err
+		}
+		switch current.Status {
+		case "success":
+			return nil
+		case "scheduled", "":
+			// keep polling
+		default: // failure, died, killed, canceled
+			return fmt.Errorf("dreamhost: task %s ended as %s", id, current.Status)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("dreamhost: task %s still %s after %s", id, current.Status, c.taskTimeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(c.taskInterval):
+		}
+	}
+}
+
+// doJSON performs a request with bearer auth, idempotency key for writes, and
+// bounded retries on 429/5xx and transport errors.
+func (c *client) doJSON(ctx context.Context, method, endpoint string, body any, idem string, out any) error {
+	var payload []byte
+	if body != nil {
+		var err error
+		if payload, err = json.Marshal(body); err != nil {
+			return fmt.Errorf("dreamhost: encoding request: %w", err)
+		}
+	}
+
+	var lastErr error
+	for attempt := range c.attempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(c.backoff(ctx, attempt, lastErr)):
+			}
+		}
+
+		var reader io.Reader
+		if payload != nil {
+			reader = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+		if err != nil {
+			return fmt.Errorf("dreamhost: building request: %w", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+		req.Header.Set("Accept", "application/json")
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if idem != "" {
+			req.Header.Set("Idempotency-Key", idem)
+		}
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("dreamhost: %s %s: %w", method, endpoint, err)
+			continue // transport error: safe to retry, the idempotency key guards writes
+		}
+
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if readErr != nil {
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("dreamhost: reading %s %s response: %w", method, endpoint, readErr)
+			continue
+		}
+		_ = resp.Body.Close()
+
+		switch {
+		case resp.StatusCode >= 200 && resp.StatusCode < 300:
+			if out == nil || len(raw) == 0 {
+				return nil
+			}
+			if err := json.Unmarshal(raw, out); err != nil {
+				return fmt.Errorf("dreamhost: decoding %s %s response: %w", method, endpoint, err)
+			}
+			return nil
+		case resp.StatusCode == http.StatusUnauthorized, resp.StatusCode == http.StatusForbidden:
+			return describeAPIError(method, endpoint, resp.StatusCode, raw,
+				"the API key was rejected; old DreamHost keys no longer work and the key needs the DNS scope set to Full Access")
+		case resp.StatusCode == http.StatusNotFound:
+			return describeAPIError(method, endpoint, resp.StatusCode, raw,
+				"zone not found; the domain must have DreamHost-hosted DNS")
+		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+			lastErr = describeAPIError(method, endpoint, resp.StatusCode, raw, "")
+			if wait := retryAfter(resp.Header.Get("Retry-After")); wait > 0 && wait <= 10*time.Second {
+				lastErr = retryAfterError{err: lastErr, after: wait}
+			}
+			continue
+		default:
+			return describeAPIError(method, endpoint, resp.StatusCode, raw, "")
+		}
+	}
+	return lastErr
+}
+
+func (c *client) backoff(ctx context.Context, attempt int, last error) time.Duration {
+	if rage, ok := last.(retryAfterError); ok && rage.after > 0 {
+		return rage.after
+	}
+	base := c.retryBackoff * time.Duration(1<<uint(attempt-1))
+	// jitter so a retried ACME challenge does not land on the same second twice
+	return base + time.Duration(rand.Int64N(int64(base)/2+1))
+}
+
+type retryAfterError struct {
+	err   error
+	after time.Duration
+}
+
+func (e retryAfterError) Error() string { return e.err.Error() }
+func (e retryAfterError) Unwrap() error { return e.err }
+
+// idempotencyKey gives a write operation a stable key across retries, which
+// the DreamHost API uses to avoid applying the same change twice.
+func idempotencyKey() string {
+	var b [16]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		return "" // the API treats a missing key as "no idempotency requested"
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func retryAfter(value string) time.Duration {
+	if value == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(value); err == nil {
+		return time.Duration(secs) * time.Second
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		if d := time.Until(when); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func describeAPIError(method, endpoint string, status int, raw []byte, hint string) error {
+	var apiErr apiError
+	if err := json.Unmarshal(raw, &apiErr); err == nil && apiErr.Code != "" {
+		if status == http.StatusTooManyRequests && apiErr.Code == "" {
+			apiErr.Code = "rate_limited"
+		}
+		if hint != "" {
+			return fmt.Errorf("%w — %s", apiErr, hint)
+		}
+		return apiErr
+	}
+	msg := strings.TrimSpace(string(raw))
+	if len(msg) > 300 {
+		msg = msg[:300] + "…"
+	}
+	if msg == "" {
+		msg = http.StatusText(status)
+	}
+	err := fmt.Errorf("dreamhost: %s %s: HTTP %d: %s", method, endpoint, status, msg)
+	if hint != "" {
+		return fmt.Errorf("%w — %s", err, hint)
+	}
+	return err
+}

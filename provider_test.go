@@ -1,0 +1,465 @@
+package dreamhost
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/libdns/libdns"
+)
+
+// mockAPI stands in for the DreamHost API v1: writes are async (202 + task),
+// reads reflect the stored zone, and the auth header must be a bearer token.
+type mockAPI struct {
+	mu       sync.Mutex
+	zone     string
+	records  []apiRecord
+	tasks    map[string]func() (string, []apiRecord)
+	nextTask int
+	seenKeys []string
+	calls    []string
+	failAuth bool
+
+	// per-test knobs
+	firstWriteStatus int // e.g. 429 on the first write only
+	writeAttempts    int
+	taskStatus       string // override for task outcome ("" = success)
+	deleteSingleOnly bool
+	t                *testing.T
+}
+
+func newMockAPI(t *testing.T, zone string, seed ...apiRecord) *mockAPI {
+	return &mockAPI{
+		zone:       zone,
+		records:    append([]apiRecord{}, seed...),
+		tasks:      map[string]func() (string, []apiRecord){},
+		taskStatus: "success",
+		t:          t,
+	}
+}
+
+func (m *mockAPI) server() *httptest.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/dns/", m.handleDNS)
+	mux.HandleFunc("/v1/tasks/", m.handleTask)
+	return httptest.NewServer(mux)
+}
+
+func (m *mockAPI) base() string { return m.server().URL + "/v1" }
+
+// testProvider wires a Provider to a mock server with fast task polling.
+func testProvider(m *mockAPI) (*Provider, *httptest.Server) {
+	srv := m.server()
+	client, err := newClient("test-key", srv.URL+"/v1")
+	if err != nil {
+		m.t.Fatalf("newClient: %v", err)
+	}
+	client.taskInterval = time.Millisecond
+	client.taskTimeout = 2 * time.Second
+	client.retryBackoff = time.Millisecond
+	return &Provider{APIKey: "test-key", client: client}, srv
+}
+
+func (m *mockAPI) handleDNS(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer test-key" {
+		http.Error(w, `{"code":"unauthorized","message":"Authentication is required."}`, http.StatusUnauthorized)
+		return
+	}
+	if m.failAuth {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"code":"unauthorized","message":"Authentication is required."}`))
+		return
+	}
+	zone := strings.TrimPrefix(r.URL.Path, "/v1/dns/")
+	if zone != m.zone {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":"not_found","message":"Domain not found."}`))
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, r.Method+" "+r.URL.Path)
+
+	switch r.Method {
+	case http.MethodGet:
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": m.records})
+	case http.MethodPost, http.MethodDelete:
+		m.writeAttempts++
+		m.seenKeys = append(m.seenKeys, r.Header.Get("Idempotency-Key"))
+		if m.firstWriteStatus != 0 && m.writeAttempts == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(m.firstWriteStatus)
+			_, _ = w.Write([]byte(`{"code":"rate_limited","message":"Too many requests."}`))
+			return
+		}
+
+		var taskID string
+		switch r.Method {
+		case http.MethodPost:
+			var body struct {
+				Records []apiRecordInput `json:"records"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":"invalid_parameter","message":"bad json"}`))
+				return
+			}
+			added := make([]apiRecord, 0, len(body.Records))
+			for _, in := range body.Records {
+				added = append(added, apiRecord{
+					Name:   in.Name,
+					Type:   in.Type,
+					Value:  valueFromFields(in.Type, in.Fields),
+					Fields: in.Fields,
+				})
+			}
+			taskID = m.queueTask(func() (string, []apiRecord) {
+				if m.taskStatus != "" && m.taskStatus != "success" {
+					return m.taskStatus, nil
+				}
+				m.records = append(m.records, added...)
+				return "success", added
+			})
+		case http.MethodDelete:
+			var body struct {
+				Record apiRecordDelete `json:"record"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":"invalid_parameter","message":"bad json"}`))
+				return
+			}
+			target := body.Record
+			taskID = m.queueTask(func() (string, []apiRecord) {
+				if m.taskStatus != "" && m.taskStatus != "success" {
+					return m.taskStatus, nil
+				}
+				kept := m.records[:0]
+				for _, rec := range m.records {
+					if strings.EqualFold(rec.Name, target.Name) && strings.EqualFold(rec.Type, target.Type) &&
+						strings.TrimSpace(rec.Value) == strings.TrimSpace(target.Value) {
+						continue
+					}
+					kept = append(kept, rec)
+				}
+				m.records = kept
+				return "success", nil
+			})
+		}
+		w.Header().Set("Location", "/v1/tasks/"+taskID)
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(apiTask{TaskID: taskID, Status: "scheduled"})
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (m *mockAPI) handleTask(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer test-key" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/v1/tasks/")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	run, ok := m.tasks[id]
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":"not_found","message":"Task not found."}`))
+		return
+	}
+	status, _ := run()
+	_ = json.NewEncoder(w).Encode(apiTask{TaskID: id, Status: status})
+}
+
+func (m *mockAPI) queueTask(run func() (string, []apiRecord)) string {
+	m.nextTask++
+	id := fmt.Sprintf("%d", m.nextTask)
+	m.tasks[id] = run
+	return id
+}
+
+func valueFromFields(typ string, fields map[string]any) string {
+	switch strings.ToUpper(typ) {
+	case "MX":
+		return fmt.Sprintf("%v %v", fields["priority"], fields["content"])
+	case "SRV":
+		return fmt.Sprintf("%v %v %v %v", fields["priority"], fields["weight"], fields["port"], fields["content"])
+	case "CAA":
+		return fmt.Sprintf("%v %v %q", fields["flag"], fields["tag"], fields["value"])
+	default:
+		if v, ok := fields["content"].(string); ok {
+			return v
+		}
+		if v, ok := fields["ip"].(string); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+func (m *mockAPI) snapshot() []apiRecord {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]apiRecord{}, m.records...)
+}
+
+func (m *mockAPI) methodCalls() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string{}, m.calls...)
+}
+
+func txt(name, text string) libdns.TXT { return libdns.TXT{Name: name, Text: text} }
+
+func TestGetRecordsTyped(t *testing.T) {
+	m := newMockAPI(t, "galese.net",
+		apiRecord{Name: "@", Domain: "galese.net", Type: "A", Value: "100.118.211.125", Fields: map[string]any{"ip": "100.118.211.125"}},
+		apiRecord{Name: "inbox", Domain: "inbox.galese.net", Type: "A", Value: "100.118.211.125", Fields: map[string]any{"ip": "100.118.211.125"}},
+		apiRecord{Name: "@", Domain: "galese.net", Type: "TXT", Value: `"v=spf1 mx ~all"`, Fields: map[string]any{"content": "v=spf1 mx ~all"}},
+		apiRecord{Name: "@", Domain: "galese.net", Type: "MX", Value: "10 mail.galese.net", Fields: map[string]any{"priority": float64(10), "content": "mail.galese.net"}},
+	)
+	p, srv := testProvider(m)
+	defer srv.Close()
+
+	records, err := p.GetRecords(context.Background(), "galese.net")
+	if err != nil {
+		t.Fatalf("GetRecords: %v", err)
+	}
+	if len(records) != 4 {
+		t.Fatalf("got %d records, want 4", len(records))
+	}
+
+	addr, ok := records[1].(libdns.Address)
+	if !ok {
+		t.Fatalf("record[1] is %T, want libdns.Address", records[1])
+	}
+	if addr.Name != "inbox" || addr.IP.String() != "100.118.211.125" {
+		t.Errorf("address = %+v", addr)
+	}
+	spff, ok := records[2].(libdns.TXT)
+	if !ok {
+		t.Fatalf("record[2] is %T, want libdns.TXT", records[2])
+	}
+	if spff.Text != "v=spf1 mx ~all" {
+		t.Errorf("txt text = %q, want unquoted content", spff.Text)
+	}
+	mx, ok := records[3].(libdns.MX)
+	if !ok {
+		t.Fatalf("record[3] is %T, want libdns.MX", records[3])
+	}
+	if mx.Preference != 10 || mx.Target != "mail.galese.net" {
+		t.Errorf("mx = %+v", mx)
+	}
+	if _, ok := records[0].(libdns.Address); !ok {
+		t.Errorf("apex record is %T, want libdns.Address", records[0])
+	}
+}
+
+// TestACMEChallengeLifecycle mirrors what Caddy's DNS-01 solver does: present
+// a TXT, confirm it is really there (writes are async), then clean up.
+func TestACMEChallengeLifecycle(t *testing.T) {
+	m := newMockAPI(t, "galese.net")
+	p, srv := testProvider(m)
+	defer srv.Close()
+	ctx := context.Background()
+
+	created, err := p.AppendRecords(ctx, "galese.net", []libdns.Record{
+		txt("_acme-challenge", "LG_EVK7qqwX55Ep5McGL3ML9RrBoEtteN0Vm0W1Rgj8"),
+	})
+	if err != nil {
+		t.Fatalf("AppendRecords: %v", err)
+	}
+	if len(created) != 1 {
+		t.Fatalf("created %d records, want 1", len(created))
+	}
+
+	stored := m.snapshot()
+	if len(stored) != 1 {
+		t.Fatalf("zone holds %d records after AppendRecords, want 1 (async task must settle first)", len(stored))
+	}
+	if stored[0].Name != "_acme-challenge" || stored[0].Type != "TXT" ||
+		stored[0].Value != "LG_EVK7qqwX55Ep5McGL3ML9RrBoEtteN0Vm0W1Rgj8" {
+		t.Errorf("stored = %+v", stored[0])
+	}
+	if strings.Contains(fmt.Sprint(stored[0].Fields), `"`) {
+		t.Errorf("TXT content must not be wrapped in quotes: %+v", stored[0].Fields)
+	}
+
+	records, err := p.GetRecords(ctx, "galese.net")
+	if err != nil || len(records) != 1 {
+		t.Fatalf("GetRecords after append: %v (%d records)", err, len(records))
+	}
+
+	deleted, err := p.DeleteRecords(ctx, "galese.net", []libdns.Record{
+		txt("_acme-challenge", "LG_EVK7qqwX55Ep5McGL3ML9RrBoEtteN0Vm0W1Rgj8"),
+	})
+	if err != nil {
+		t.Fatalf("DeleteRecords: %v", err)
+	}
+	if len(deleted) != 1 {
+		t.Fatalf("deleted %d records, want 1", len(deleted))
+	}
+	if left := m.snapshot(); len(left) != 0 {
+		t.Errorf("zone still holds %d records", len(left))
+	}
+}
+
+func TestDeleteRecordsIgnoresNonMatchingValue(t *testing.T) {
+	m := newMockAPI(t, "galese.net",
+		apiRecord{Name: "_acme-challenge", Type: "TXT", Value: "aaa", Fields: map[string]any{"content": "aaa"}},
+	)
+	p, srv := testProvider(m)
+	defer srv.Close()
+
+	deleted, err := p.DeleteRecords(context.Background(), "galese.net", []libdns.Record{txt("_acme-challenge", "bbb")})
+	if err != nil {
+		t.Fatalf("DeleteRecords: %v", err)
+	}
+	if len(deleted) != 0 {
+		t.Errorf("deleted %+v, want none", deleted)
+	}
+	for _, call := range m.methodCalls() {
+		if strings.HasPrefix(call, "DELETE") {
+			t.Errorf("no DELETE should have been issued, saw %s", call)
+		}
+	}
+	if len(m.snapshot()) != 1 {
+		t.Errorf("zone record should be untouched")
+	}
+}
+
+func TestSetRecordsReplacesStaleTXT(t *testing.T) {
+	m := newMockAPI(t, "galese.net",
+		apiRecord{Name: "_acme-challenge", Type: "TXT", Value: "old-token", Fields: map[string]any{"content": "old-token"}},
+	)
+	p, srv := testProvider(m)
+	defer srv.Close()
+
+	if _, err := p.SetRecords(context.Background(), "galese.net", []libdns.Record{
+		txt("_acme-challenge", "new-token"),
+	}); err != nil {
+		t.Fatalf("SetRecords: %v", err)
+	}
+
+	got := m.snapshot()
+	if len(got) != 1 || got[0].Value != "new-token" {
+		t.Fatalf("zone = %+v, want exactly one TXT with new-token", got)
+	}
+}
+
+func TestWriteRetriesRateLimitWithStableIdempotencyKey(t *testing.T) {
+	m := newMockAPI(t, "galese.net")
+	m.firstWriteStatus = http.StatusTooManyRequests
+	p, srv := testProvider(m)
+	defer srv.Close()
+
+	if _, err := p.AppendRecords(context.Background(), "galese.net", []libdns.Record{
+		txt("_acme-challenge", "token"),
+	}); err != nil {
+		t.Fatalf("AppendRecords after 429: %v", err)
+	}
+	if m.writeAttempts != 2 {
+		t.Fatalf("write attempts = %d, want 2 (429 then success)", m.writeAttempts)
+	}
+	if len(m.seenKeys) != 2 || m.seenKeys[0] == "" || m.seenKeys[0] != m.seenKeys[1] {
+		t.Errorf("idempotency keys = %q, want the same non-empty key on retry", m.seenKeys)
+	}
+	if got := m.snapshot(); len(got) != 1 {
+		t.Errorf("zone = %+v, want the record created exactly once", got)
+	}
+}
+
+func TestFailedTaskIsAnError(t *testing.T) {
+	m := newMockAPI(t, "galese.net")
+	m.taskStatus = "failure"
+	p, srv := testProvider(m)
+	defer srv.Close()
+
+	_, err := p.AppendRecords(context.Background(), "galese.net", []libdns.Record{txt("_acme-challenge", "token")})
+	if err == nil || !strings.Contains(err.Error(), "ended as failure") {
+		t.Fatalf("err = %v, want the task failure surfaced", err)
+	}
+}
+
+func TestAuthErrorExplainsTheKey(t *testing.T) {
+	m := newMockAPI(t, "galese.net")
+	m.failAuth = true
+	p, srv := testProvider(m)
+	defer srv.Close()
+
+	_, err := p.GetRecords(context.Background(), "galese.net")
+	if err == nil || !strings.Contains(err.Error(), "Full Access") {
+		t.Fatalf("err = %v, want guidance about the API key scope", err)
+	}
+}
+
+func TestMissingKeyFailsFast(t *testing.T) {
+	p := &Provider{}
+	if _, err := p.GetRecords(context.Background(), "galese.net"); err == nil ||
+		!strings.Contains(err.Error(), "API key is required") {
+		t.Fatalf("err = %v, want a clear missing-key error", err)
+	}
+}
+
+func TestApexNameMapping(t *testing.T) {
+	if got := dhName("@", "galese.net"); got != "@" {
+		t.Errorf("dhName(@) = %q", got)
+	}
+	if got := dhName("galese.net.", "galese.net"); got != "@" {
+		t.Errorf("dhName(fqdn apex) = %q", got)
+	}
+	if got := dhName("_acme-challenge", "galese.net"); got != "_acme-challenge" {
+		t.Errorf("dhName(_acme-challenge) = %q", got)
+	}
+	if got := dhName("_acme-challenge.galese.net.", "galese.net"); got != "_acme-challenge" {
+		t.Errorf("dhName(fqdn) = %q", got)
+	}
+	if got := libdnsName("_acme-challenge.galese.net", "galese.net"); got != "_acme-challenge" {
+		t.Errorf("libdnsName(fqdn) = %q", got)
+	}
+	if got := libdnsName("", "galese.net"); got != "@" {
+		t.Errorf("libdnsName(empty) = %q", got)
+	}
+}
+
+func TestTypedRecordRoundTrip(t *testing.T) {
+	recs := []libdns.Record{
+		libdns.Address{Name: "www", IP: parseAddr(t, "203.0.113.7")},
+		libdns.TXT{Name: "@", Text: "v=spf1 mx ~all"},
+		libdns.MX{Name: "@", Preference: 10, Target: "mail.example.com"},
+		libdns.CNAME{Name: "shop", Target: "www.example.com"},
+		libdns.SRV{Name: "_xmpp-client", Service: "xmpp-client", Transport: "tcp", Priority: 10, Weight: 5, Port: 5222, Target: "xmpp.example.com"},
+		libdns.CAA{Name: "@", Flags: 0, Tag: "issue", Value: "letsencrypt.org"},
+	}
+	for _, rec := range recs {
+		fields, value, err := fieldsFromRecord(rec)
+		if err != nil {
+			t.Fatalf("%T: %v", rec, err)
+		}
+		if value == "" || len(fields) == 0 {
+			t.Fatalf("%T: empty fields/value (%v / %q)", rec, fields, value)
+		}
+	}
+	// A type DreamHost has no fields object for must be refused, not silently sent.
+	if _, _, err := fieldsFromRecord(libdns.RR{Name: "x", Type: "SSHFP", Data: "1 1 aa"}); err == nil {
+		t.Errorf("want an unsupported-type error for SSHFP")
+	}
+}
+
+func parseAddr(t *testing.T, s string) netip.Addr {
+	t.Helper()
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		t.Fatalf("ParseAddr(%q): %v", s, err)
+	}
+	return addr
+}

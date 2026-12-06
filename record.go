@@ -194,6 +194,26 @@ func recordFromAPI(rec apiRecord, zone string) (libdns.Record, error) {
 	}
 }
 
+// renderedValue rebuilds DreamHost's flat "value" rendering from a typed
+// fields object, so a queued write can be matched against what GET
+// /v1/dns/{domain} reports.
+func renderedValue(typ string, fields map[string]any) string {
+	switch strings.ToUpper(typ) {
+	case "A", "AAAA":
+		return fieldString(fields, "ip", "")
+	case "MX":
+		return fmt.Sprintf("%d %s", fieldNumber(fields, "priority"), fieldString(fields, "content", ""))
+	case "SRV":
+		return fmt.Sprintf("%d %d %d %s",
+			fieldNumber(fields, "priority"), fieldNumber(fields, "weight"),
+			fieldNumber(fields, "port"), fieldString(fields, "content", ""))
+	case "CAA":
+		return fmt.Sprintf("%d %s %q", fieldNumber(fields, "flag"), fieldString(fields, "tag", ""), fieldString(fields, "value", ""))
+	default:
+		return fieldString(fields, "content", "")
+	}
+}
+
 func fieldString(fields map[string]any, key, fallback string) string {
 	if v, ok := fields[key]; ok {
 		if s, ok := v.(string); ok && s != "" {

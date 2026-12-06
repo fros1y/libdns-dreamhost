@@ -35,8 +35,11 @@ type mockAPI struct {
 	firstWriteStatus int // e.g. 429 on the first write only
 	writeAttempts    int
 	taskStatus       string // override for task outcome ("" = success)
-	deleteSingleOnly bool
-	t                *testing.T
+	// applyWhilePending reproduces the live API: the change lands in the zone
+	// while the task keeps reporting "scheduled".
+	applyWhilePending bool
+	deleteSingleOnly  bool
+	t                 *testing.T
 }
 
 func newMockAPI(t *testing.T, zone string, seed ...apiRecord) *mockAPI {
@@ -66,7 +69,8 @@ func testProvider(m *mockAPI) (*Provider, *httptest.Server) {
 		m.t.Fatalf("newClient: %v", err)
 	}
 	client.taskInterval = time.Millisecond
-	client.taskTimeout = 2 * time.Second
+	client.taskTimeout = time.Second
+	client.verifyTimeout = 3 * time.Second
 	client.retryBackoff = time.Millisecond
 	return &Provider{APIKey: "test-key", client: client}, srv
 }
@@ -136,11 +140,20 @@ func (m *mockAPI) handleDNS(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 			taskID = m.queueTask(func() (string, []apiRecord) {
-				if m.taskStatus != "" && m.taskStatus != "success" {
-					return m.taskStatus, nil
+				terminal := m.taskStatus == "" || m.taskStatus == "success"
+				if terminal || m.applyWhilePending {
+					// The task endpoint may be polled repeatedly; applying must
+					// be idempotent, as it is on the real API.
+					for _, rec := range added {
+						if !holds(m.records, m.zone, rec.Name, rec.Type, rec.Value) {
+							m.records = append(m.records, rec)
+						}
+					}
 				}
-				m.records = append(m.records, added...)
-				return "success", added
+				if terminal {
+					return "success", added
+				}
+				return m.taskStatus, added
 			})
 		case http.MethodDelete:
 			var body struct {
@@ -153,19 +166,22 @@ func (m *mockAPI) handleDNS(w http.ResponseWriter, r *http.Request) {
 			}
 			target := body.Record
 			taskID = m.queueTask(func() (string, []apiRecord) {
-				if m.taskStatus != "" && m.taskStatus != "success" {
-					return m.taskStatus, nil
-				}
-				kept := m.records[:0]
-				for _, rec := range m.records {
-					if strings.EqualFold(rec.Name, target.Name) && strings.EqualFold(rec.Type, target.Type) &&
-						strings.TrimSpace(rec.Value) == strings.TrimSpace(target.Value) {
-						continue
+				terminal := m.taskStatus == "" || m.taskStatus == "success"
+				if terminal || m.applyWhilePending {
+					kept := m.records[:0]
+					for _, rec := range m.records {
+						if strings.EqualFold(rec.Name, target.Name) && strings.EqualFold(rec.Type, target.Type) &&
+							strings.TrimSpace(rec.Value) == strings.TrimSpace(target.Value) {
+							continue
+						}
+						kept = append(kept, rec)
 					}
-					kept = append(kept, rec)
+					m.records = kept
 				}
-				m.records = kept
-				return "success", nil
+				if terminal {
+					return "success", nil
+				}
+				return m.taskStatus, nil
 			})
 		}
 		w.Header().Set("Location", "/v1/tasks/"+taskID)
@@ -524,5 +540,53 @@ func TestZoneAcceptedWithTrailingDot(t *testing.T) {
 	}
 	if _, err := p.GetRecords(context.Background(), "galese.net."); err != nil {
 		t.Errorf("GetRecords(zone=\"galese.net.\"): %v", err)
+	}
+}
+
+// Live behaviour observed 2026-12-06: DreamHost applied the TXT record (it
+// showed up in GET /v1/dns/{zone}) while the task kept reporting "scheduled"
+// well past any reasonable wait. A pending task must not fail the write when
+// the zone already reflects it.
+func TestPendingTaskWithAppliedRecordSucceeds(t *testing.T) {
+	m := newMockAPI(t, "galese.net")
+	m.taskStatus = "scheduled"
+	m.applyWhilePending = true
+	p, srv := testProvider(m)
+	defer srv.Close()
+	ctx := context.Background()
+
+	if _, err := p.AppendRecords(ctx, "galese.net", []libdns.Record{
+		txt("_acme-challenge", "token"),
+	}); err != nil {
+		t.Fatalf("AppendRecords with a pending-but-applied task: %v", err)
+	}
+	if got := m.snapshot(); len(got) != 1 {
+		t.Fatalf("zone = %+v", got)
+	}
+
+	if _, err := p.DeleteRecords(ctx, "galese.net", []libdns.Record{
+		txt("_acme-challenge", "token"),
+	}); err != nil {
+		t.Fatalf("DeleteRecords with a pending-but-applied task: %v", err)
+	}
+	if left := m.snapshot(); len(left) != 0 {
+		t.Errorf("zone = %+v, want the record gone", left)
+	}
+}
+
+// A pending task with no state change is still an error — we must not pretend
+// the record is there.
+func TestPendingTaskWithNoChangeErrors(t *testing.T) {
+	m := newMockAPI(t, "galese.net")
+	m.taskStatus = "scheduled"
+	p, srv := testProvider(m)
+	defer srv.Close()
+
+	_, err := p.AppendRecords(context.Background(), "galese.net", []libdns.Record{
+		txt("_acme-challenge", "token"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "still scheduled") ||
+		!strings.Contains(err.Error(), "not present in zone") {
+		t.Fatalf("err = %v, want both the pending task and the missing record", err)
 	}
 }

@@ -26,8 +26,22 @@ const (
 	defaultAttempts     = 3
 	defaultRetryBackoff = 500 * time.Millisecond
 	defaultTaskTimeout  = 45 * time.Second
-	defaultTaskInterval = time.Second
+	defaultTaskInterval = 2 * time.Second
+	defaultVerifyWindow = 20 * time.Second
 )
+
+// taskPendingError means DreamHost's task had not left the scheduled state
+// within the poll window. The observed zone state decides whether that is
+// harmless (in practice the change is already queued/visible) or a real
+// failure, so callers inspect the zone before giving up.
+type taskPendingError struct {
+	taskID string
+	after  time.Duration
+}
+
+func (e taskPendingError) Error() string {
+	return fmt.Sprintf("dreamhost: task %s still scheduled after %s", e.taskID, e.after)
+}
 
 // client is a minimal JSON client for the DreamHost API v1 DNS endpoints.
 type client struct {
@@ -35,10 +49,11 @@ type client struct {
 	baseURL    string
 	httpClient *http.Client
 
-	attempts     int
-	retryBackoff time.Duration
-	taskTimeout  time.Duration
-	taskInterval time.Duration
+	attempts      int
+	retryBackoff  time.Duration
+	taskTimeout   time.Duration
+	taskInterval  time.Duration
+	verifyTimeout time.Duration
 }
 
 func newClient(apiKey, baseURL string) (*client, error) {
@@ -52,13 +67,14 @@ func newClient(apiKey, baseURL string) (*client, error) {
 		return nil, fmt.Errorf("dreamhost: bad API base URL %q: %w", baseURL, err)
 	}
 	return &client{
-		apiKey:       strings.TrimSpace(apiKey),
-		baseURL:      strings.TrimRight(baseURL, "/"),
-		httpClient:   &http.Client{Timeout: 30 * time.Second},
-		attempts:     defaultAttempts,
-		retryBackoff: defaultRetryBackoff,
-		taskTimeout:  defaultTaskTimeout,
-		taskInterval: defaultTaskInterval,
+		apiKey:        strings.TrimSpace(apiKey),
+		baseURL:       strings.TrimRight(baseURL, "/"),
+		httpClient:    &http.Client{Timeout: 30 * time.Second},
+		attempts:      defaultAttempts,
+		retryBackoff:  defaultRetryBackoff,
+		taskTimeout:   defaultTaskTimeout,
+		taskInterval:  defaultTaskInterval,
+		verifyTimeout: defaultVerifyWindow,
 	}, nil
 }
 
@@ -135,17 +151,21 @@ func (c *client) listRecords(ctx context.Context, zone string) ([]apiRecord, err
 	return out.Data, nil
 }
 
-// createRecords submits records and waits for DreamHost's async task to finish.
+// createRecords submits records and waits for the change to take effect.
 func (c *client) createRecords(ctx context.Context, zone string, recs []apiRecordInput) error {
 	body := map[string]any{"records": recs}
 	var task apiTask
 	if err := c.doJSON(ctx, http.MethodPost, c.dnsURL(zone), body, idempotencyKey(), &task); err != nil {
 		return err
 	}
-	return c.awaitTask(ctx, task)
+	err := c.awaitTask(ctx, task)
+	if err == nil {
+		return nil
+	}
+	return c.settlePendingTask(ctx, zone, err, checksFromInputs(recs), true)
 }
 
-// deleteRecords removes records and waits for the async task to finish.
+// deleteRecords removes records and waits for the change to take effect.
 func (c *client) deleteRecords(ctx context.Context, zone string, recs []apiRecordDelete) error {
 	endpoint := c.dnsURL(zone)
 	if len(recs) == 1 {
@@ -153,7 +173,11 @@ func (c *client) deleteRecords(ctx context.Context, zone string, recs []apiRecor
 		if err := c.doJSON(ctx, http.MethodDelete, endpoint, map[string]any{"record": recs[0]}, idempotencyKey(), &task); err != nil {
 			return err
 		}
-		return c.awaitTask(ctx, task)
+		err := c.awaitTask(ctx, task)
+		if err == nil {
+			return nil
+		}
+		return c.settlePendingTask(ctx, zone, err, checksFromDeletes(recs), false)
 	}
 	// The v1 delete endpoint takes one record per request; issue them in order.
 	for _, rec := range recs {
@@ -161,11 +185,98 @@ func (c *client) deleteRecords(ctx context.Context, zone string, recs []apiRecor
 		if err := c.doJSON(ctx, http.MethodDelete, endpoint, map[string]any{"record": rec}, idempotencyKey(), &task); err != nil {
 			return err
 		}
-		if err := c.awaitTask(ctx, task); err != nil {
-			return err
+		err := c.awaitTask(ctx, task)
+		if err == nil {
+			continue
+		}
+		if serr := c.settlePendingTask(ctx, zone, err, []recordCheck{checkFromDelete(rec)}, false); serr != nil {
+			return serr
 		}
 	}
 	return nil
+}
+
+// settlePendingTask decides what to do when DreamHost's task never left the
+// scheduled state: if the zone already shows the requested state, the write
+// landed and the task record is simply lagging (observed in production), so
+// the caller can proceed; otherwise surface the original task error.
+func (c *client) settlePendingTask(ctx context.Context, zone string, taskErr error, checks []recordCheck, present bool) error {
+	pending := taskPendingError{}
+	if !errors.As(taskErr, &pending) {
+		return taskErr
+	}
+	if err := c.verifyZoneState(ctx, zone, checks, present); err != nil {
+		return fmt.Errorf("%w; and %v", taskErr, err)
+	}
+	return nil
+}
+
+// recordCheck is one (name, type, value) state expected in the zone.
+type recordCheck struct {
+	name  string
+	typ   string
+	value string
+}
+
+func checkFromDelete(rec apiRecordDelete) recordCheck {
+	return recordCheck{name: rec.Name, typ: rec.Type, value: rec.Value}
+}
+
+func checksFromDeletes(recs []apiRecordDelete) []recordCheck {
+	checks := make([]recordCheck, 0, len(recs))
+	for _, rec := range recs {
+		checks = append(checks, checkFromDelete(rec))
+	}
+	return checks
+}
+
+func checksFromInputs(recs []apiRecordInput) []recordCheck {
+	checks := make([]recordCheck, 0, len(recs))
+	for _, rec := range recs {
+		checks = append(checks, recordCheck{
+			name:  rec.Name,
+			typ:   rec.Type,
+			value: renderedValue(rec.Type, rec.Fields),
+		})
+	}
+	return checks
+}
+
+// verifyZoneState gives the zone a short grace period to show the requested
+// state, then reports which records are still not in that state.
+func (c *client) verifyZoneState(ctx context.Context, zone string, checks []recordCheck, present bool) error {
+	if len(checks) == 0 {
+		return nil
+	}
+	deadline := time.Now().Add(c.verifyTimeout)
+	for {
+		existing, err := c.listRecords(ctx, zone)
+		if err != nil {
+			return fmt.Errorf("checking zone state: %w", err)
+		}
+		missing := make([]recordCheck, 0, len(checks))
+		for _, check := range checks {
+			if holds(existing, zone, check.name, check.typ, check.value) == present {
+				continue
+			}
+			missing = append(missing, check)
+		}
+		if len(missing) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			want := "present"
+			if !present {
+				want = "absent"
+			}
+			return fmt.Errorf("records %v are not %s in zone %q", missing, want, zone)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 // awaitTask polls GET /v1/tasks/{id} until the task leaves the scheduled state.
@@ -193,7 +304,7 @@ func (c *client) awaitTask(ctx context.Context, task apiTask) error {
 			return fmt.Errorf("dreamhost: task %s ended as %s", id, current.Status)
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("dreamhost: task %s still %s after %s", id, current.Status, c.taskTimeout)
+			return taskPendingError{taskID: id, after: c.taskTimeout}
 		}
 		select {
 		case <-ctx.Done():

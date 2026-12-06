@@ -91,37 +91,3 @@ func (r *authoritativeResolver) AuthoritativeTXT(ctx context.Context, zone, name
 	}
 	return values, nil
 }
-
-// waitForTXT polls the authoritative answer for name until want appears (or
-// disappears, when want == "") or the window closes.
-func (c *client) waitForTXT(ctx context.Context, zone, name, want string, window time.Duration) error {
-	if c.lookupTXT == nil {
-		return fmt.Errorf("dreamhost: no DNS verifier configured")
-	}
-	deadline := time.Now().Add(window)
-	for {
-		values, err := c.lookupTXT.AuthoritativeTXT(ctx, zone, name)
-		if err == nil {
-			if want == "" {
-				// Nothing to wait for beyond an answer being available.
-				return nil
-			}
-			for _, value := range values {
-				if strings.TrimSpace(strings.Trim(value, `"`)) == strings.TrimSpace(want) {
-					return nil
-				}
-			}
-		}
-		if time.Now().After(deadline) {
-			if err != nil {
-				return fmt.Errorf("dreamhost: %q not confirmed in DNS: %w", name, err)
-			}
-			return fmt.Errorf("dreamhost: %q not served by %s yet (authoritative TXT: %v)", name, zone, values)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(c.verifyInterval):
-		}
-	}
-}

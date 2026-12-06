@@ -85,6 +85,8 @@ func testProvider(m *mockAPI) (*Provider, *httptest.Server) {
 	client.taskTimeout = time.Second
 	client.verifyTimeout = 4 * time.Second
 	client.verifyInterval = 5 * time.Millisecond
+	client.presentTimeout = 6 * time.Second
+	client.presentInterval = 5 * time.Millisecond
 	client.retryBackoff = time.Millisecond
 	client.lookupTXT = fakeTXT{m: m}
 	return &Provider{APIKey: "test-key", client: client}, srv
@@ -670,6 +672,8 @@ func TestSlowTaskIsWaitedOut(t *testing.T) {
 	defer srv.Close()
 	p.client.taskInterval = 50 * time.Millisecond
 	p.client.taskTimeout = 3 * time.Second
+	p.client.presentTimeout = 5 * time.Second
+	p.client.presentInterval = 10 * time.Millisecond
 
 	if _, err := p.AppendRecords(context.Background(), "galese.net", []libdns.Record{
 		txt("_acme-challenge", "token"),
@@ -681,13 +685,16 @@ func TestSlowTaskIsWaitedOut(t *testing.T) {
 	}
 }
 
-func TestDefaultTaskTimeoutCoversQueueLag(t *testing.T) {
+func TestDefaultPresentWindowCoversQueueLag(t *testing.T) {
 	client, err := newClient("key", "http://127.0.0.1:1")
 	if err != nil {
 		t.Fatalf("newClient: %v", err)
 	}
-	if client.taskTimeout < 3*time.Minute {
-		t.Errorf("taskTimeout = %s, want minutes to cover DreamHost's queue", client.taskTimeout)
+	if client.presentTimeout < 3*time.Minute {
+		t.Errorf("presentTimeout = %s, want minutes to cover DreamHost's variable queue", client.presentTimeout)
+	}
+	if client.presentTimeout > 6*time.Minute {
+		t.Errorf("presentTimeout = %s, must stay inside Caddy's solve budget", client.presentTimeout)
 	}
 }
 

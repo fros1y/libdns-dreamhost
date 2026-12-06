@@ -32,11 +32,18 @@ const (
 	// give up on propagation, so wait for the task.
 	defaultTaskTimeout  = 5 * time.Minute
 	defaultTaskInterval = 2 * time.Second
-	// defaultVerifyWindow is how long the provider waits for the zone's
-	// nameservers to serve a written record (observed ~22 s after the task
-	// ran), and how long it waits for a delete to clear the config listing.
+	// defaultVerifyWindow is how long a delete may take to clear DreamHost's
+	// configuration listing.
 	defaultVerifyWindow   = 60 * time.Second
 	defaultVerifyInterval = 2 * time.Second
+	// defaultPresentTimeout bounds how long a present waits for the zone's
+	// nameservers to serve the new record. DreamHost's apply latency is
+	// wildly variable (task success measured at t+34 s and at t+3m08 s;
+	// served DNS follows the task by ~20 s), and ACME validators query DNS,
+	// so this is the only wait that matters. Kept under Caddy's ~7-minute
+	// solve budget.
+	defaultPresentTimeout  = 5 * time.Minute
+	defaultPresentInterval = 3 * time.Second
 )
 
 // taskPendingError means DreamHost's task had not left the scheduled state
@@ -65,6 +72,9 @@ type client struct {
 	verifyTimeout  time.Duration
 	verifyInterval time.Duration
 
+	presentTimeout  time.Duration
+	presentInterval time.Duration
+
 	// lookupTXT confirms a presented record is actually served by the zone's
 	// nameservers; DreamHost's task record and its config listing both lag.
 	lookupTXT txtLooker
@@ -90,7 +100,10 @@ func newClient(apiKey, baseURL string) (*client, error) {
 		taskInterval:   defaultTaskInterval,
 		verifyTimeout:  defaultVerifyWindow,
 		verifyInterval: defaultVerifyInterval,
-		lookupTXT:      newAuthoritativeResolver(),
+
+		presentTimeout:  defaultPresentTimeout,
+		presentInterval: defaultPresentInterval,
+		lookupTXT:       newAuthoritativeResolver(),
 	}, nil
 }
 
@@ -170,41 +183,103 @@ func (c *client) listRecords(ctx context.Context, zone string) ([]apiRecord, err
 // createRecords submits records and waits until the zone's nameservers
 // actually serve them.
 //
-// Two DreamHost signals are unreliable on their own, both measured live on
-// 2026-12-06: the write task can stay "scheduled" for 34 s or for 7 minutes,
-// and GET /v1/dns/{domain} lists a record well before ns1-3.dreamhost.com
-// serves it (task success at t+34 s, DNS answer at t+56 s). An ACME solver
-// validates against served DNS, so served DNS is what this waits for.
+// Three candidate completion signals, all measured live on 2026-12-06:
+//   - the write task: 34 s to success once, "scheduled" for 3m08s another time;
+//   - GET /v1/dns/{domain}: lists a queued write immediately, long before DNS;
+//   - the zone's own nameservers: answered the value at t+56 s.
+//
+// Only the third is what an ACME validator queries, so it is what this waits
+// for; the task is polled only to notice an explicit failure early.
 func (c *client) createRecords(ctx context.Context, zone string, recs []apiRecordInput) error {
 	body := map[string]any{"records": recs}
 	var task apiTask
 	if err := c.doJSON(ctx, http.MethodPost, c.dnsURL(zone), body, idempotencyKey(), &task); err != nil {
 		return err
 	}
-	if err := c.awaitTask(ctx, task); err != nil {
-		pending := taskPendingError{}
-		if !errors.As(err, &pending) {
-			return err
-		}
-		// A task that never reported a terminal state is not proof the write
-		// failed; the authoritative answer below decides.
-	}
-	return c.confirmServed(ctx, zone, recs)
+	return c.waitForServed(ctx, zone, recs, task)
 }
 
-// confirmServed waits for each record to be answered by the zone's own
-// nameservers.
-func (c *client) confirmServed(ctx context.Context, zone string, recs []apiRecordInput) error {
+// waitForServed polls the zone's authoritative nameservers until every written
+// record is answered there.
+func (c *client) waitForServed(ctx context.Context, zone string, recs []apiRecordInput, task apiTask) error {
+	want := make(map[string]string, len(recs))
 	for _, rec := range recs {
 		value := renderedValue(rec.Type, rec.Fields)
 		if value == "" {
 			continue
 		}
-		if err := c.waitForTXT(ctx, zone, fqdn(rec.Name, zone), value, c.verifyTimeout); err != nil {
-			return err
+		want[fqdn(rec.Name, zone)] = value
+	}
+	if len(want) == 0 {
+		return nil
+	}
+
+	trimmedZone := strings.TrimSuffix(strings.TrimSpace(zone), ".")
+	taskID := ""
+	if task.TaskID != nil {
+		taskID = fmt.Sprint(task.TaskID)
+	}
+	taskStatus := task.Status
+	deadline := time.Now().Add(c.presentTimeout)
+
+	for {
+		var missing []string
+		var lastLookupErr error
+		seen := map[string][]string{}
+		for name, value := range want {
+			values, err := c.lookupTXT.AuthoritativeTXT(ctx, trimmedZone, name)
+			if err != nil {
+				lastLookupErr = err
+				missing = append(missing, name)
+				continue
+			}
+			if !servesValue(values, value) {
+				missing = append(missing, name)
+				seen[name] = values
+			}
+		}
+		if len(missing) == 0 {
+			return nil
+		}
+
+		if time.Now().After(deadline) {
+			if lastLookupErr != nil {
+				return fmt.Errorf("dreamhost: %v not confirmed in DNS for zone %q within %s: %w",
+					missing, trimmedZone, c.presentTimeout, lastLookupErr)
+			}
+			return fmt.Errorf("dreamhost: %v not served by zone %q within %s (authoritative answers: %v; task %s last %s)",
+				missing, trimmedZone, c.presentTimeout, seen, taskID, taskStatus)
+		}
+
+		// The task is only useful as an early failure signal.
+		if taskID != "" {
+			var current apiTask
+			if err := c.doJSON(ctx, http.MethodGet, c.baseURL+"/tasks/"+url.PathEscape(taskID), nil, "", &current); err == nil {
+				taskStatus = current.Status
+				switch current.Status {
+				case "failure", "died", "killed", "canceled":
+					return fmt.Errorf("dreamhost: task %s ended as %s; %v were never served by zone %q",
+						taskID, current.Status, missing, trimmedZone)
+				}
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(c.presentInterval):
 		}
 	}
-	return nil
+}
+
+func servesValue(values []string, want string) bool {
+	want = strings.TrimSpace(want)
+	for _, value := range values {
+		if strings.TrimSpace(strings.Trim(value, `"`)) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // fqdn turns a libdns-style relative name back into a queryable name.

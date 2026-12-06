@@ -32,7 +32,11 @@ const (
 	// give up on propagation, so wait for the task.
 	defaultTaskTimeout  = 5 * time.Minute
 	defaultTaskInterval = 2 * time.Second
-	defaultVerifyWindow = 20 * time.Second
+	// defaultVerifyWindow is how long the provider waits for the zone's
+	// nameservers to serve a written record (observed ~22 s after the task
+	// ran), and how long it waits for a delete to clear the config listing.
+	defaultVerifyWindow   = 60 * time.Second
+	defaultVerifyInterval = 2 * time.Second
 )
 
 // taskPendingError means DreamHost's task had not left the scheduled state
@@ -54,11 +58,16 @@ type client struct {
 	baseURL    string
 	httpClient *http.Client
 
-	attempts      int
-	retryBackoff  time.Duration
-	taskTimeout   time.Duration
-	taskInterval  time.Duration
-	verifyTimeout time.Duration
+	attempts       int
+	retryBackoff   time.Duration
+	taskTimeout    time.Duration
+	taskInterval   time.Duration
+	verifyTimeout  time.Duration
+	verifyInterval time.Duration
+
+	// lookupTXT confirms a presented record is actually served by the zone's
+	// nameservers; DreamHost's task record and its config listing both lag.
+	lookupTXT txtLooker
 }
 
 func newClient(apiKey, baseURL string) (*client, error) {
@@ -72,14 +81,16 @@ func newClient(apiKey, baseURL string) (*client, error) {
 		return nil, fmt.Errorf("dreamhost: bad API base URL %q: %w", baseURL, err)
 	}
 	return &client{
-		apiKey:        strings.TrimSpace(apiKey),
-		baseURL:       strings.TrimRight(baseURL, "/"),
-		httpClient:    &http.Client{Timeout: 30 * time.Second},
-		attempts:      defaultAttempts,
-		retryBackoff:  defaultRetryBackoff,
-		taskTimeout:   defaultTaskTimeout,
-		taskInterval:  defaultTaskInterval,
-		verifyTimeout: defaultVerifyWindow,
+		apiKey:         strings.TrimSpace(apiKey),
+		baseURL:        strings.TrimRight(baseURL, "/"),
+		httpClient:     &http.Client{Timeout: 30 * time.Second},
+		attempts:       defaultAttempts,
+		retryBackoff:   defaultRetryBackoff,
+		taskTimeout:    defaultTaskTimeout,
+		taskInterval:   defaultTaskInterval,
+		verifyTimeout:  defaultVerifyWindow,
+		verifyInterval: defaultVerifyInterval,
+		lookupTXT:      newAuthoritativeResolver(),
 	}, nil
 }
 
@@ -156,18 +167,57 @@ func (c *client) listRecords(ctx context.Context, zone string) ([]apiRecord, err
 	return out.Data, nil
 }
 
-// createRecords submits records and waits for the change to take effect.
+// createRecords submits records and waits until the zone's nameservers
+// actually serve them.
+//
+// Two DreamHost signals are unreliable on their own, both measured live on
+// 2026-12-06: the write task can stay "scheduled" for 34 s or for 7 minutes,
+// and GET /v1/dns/{domain} lists a record well before ns1-3.dreamhost.com
+// serves it (task success at t+34 s, DNS answer at t+56 s). An ACME solver
+// validates against served DNS, so served DNS is what this waits for.
 func (c *client) createRecords(ctx context.Context, zone string, recs []apiRecordInput) error {
 	body := map[string]any{"records": recs}
 	var task apiTask
 	if err := c.doJSON(ctx, http.MethodPost, c.dnsURL(zone), body, idempotencyKey(), &task); err != nil {
 		return err
 	}
-	err := c.awaitTask(ctx, task)
-	if err == nil {
-		return nil
+	if err := c.awaitTask(ctx, task); err != nil {
+		pending := taskPendingError{}
+		if !errors.As(err, &pending) {
+			return err
+		}
+		// A task that never reported a terminal state is not proof the write
+		// failed; the authoritative answer below decides.
 	}
-	return c.settlePendingTask(ctx, zone, err, checksFromInputs(recs), true)
+	return c.confirmServed(ctx, zone, recs)
+}
+
+// confirmServed waits for each record to be answered by the zone's own
+// nameservers.
+func (c *client) confirmServed(ctx context.Context, zone string, recs []apiRecordInput) error {
+	for _, rec := range recs {
+		value := renderedValue(rec.Type, rec.Fields)
+		if value == "" {
+			continue
+		}
+		if err := c.waitForTXT(ctx, zone, fqdn(rec.Name, zone), value, c.verifyTimeout); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// fqdn turns a libdns-style relative name back into a queryable name.
+func fqdn(name, zone string) string {
+	zone = strings.TrimSuffix(strings.TrimSpace(zone), ".")
+	name = strings.TrimSuffix(strings.TrimSpace(name), ".")
+	if name == "" || name == "@" {
+		return zone
+	}
+	if strings.HasSuffix(strings.ToLower(name), "."+strings.ToLower(zone)) {
+		return name
+	}
+	return name + "." + zone
 }
 
 // deleteRecords removes records and waits for the change to take effect.

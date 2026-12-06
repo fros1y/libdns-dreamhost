@@ -22,9 +22,14 @@ var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-
 // mockAPI stands in for the DreamHost API v1: writes are async (202 + task),
 // reads reflect the stored zone, and the auth header must be a bearer token.
 type mockAPI struct {
-	mu       sync.Mutex
-	zone     string
+	mu   sync.Mutex
+	zone string
+	// records is DreamHost's configuration listing, which shows a queued write
+	// right away; served is what the zone's nameservers actually answer, which
+	// only changes when the task runs. The real API differs between the two by
+	// tens of seconds to minutes, and ACME validates against served DNS.
 	records  []apiRecord
+	served   []apiRecord
 	tasks    map[string]func() (string, []apiRecord)
 	nextTask int
 	seenKeys []string
@@ -38,6 +43,9 @@ type mockAPI struct {
 	// applyWhilePending reproduces the live API: the change lands in the zone
 	// while the task keeps reporting "scheduled".
 	applyWhilePending bool
+	// serveWrites=false models a write the task reports as successful but that
+	// never reaches the nameservers.
+	serveWrites bool
 	// pendingPolls keeps a task "scheduled" for that many status polls, the
 	// way the live API did for ~3 minutes before applying a write.
 	pendingPolls     int
@@ -47,11 +55,13 @@ type mockAPI struct {
 
 func newMockAPI(t *testing.T, zone string, seed ...apiRecord) *mockAPI {
 	return &mockAPI{
-		zone:       zone,
-		records:    append([]apiRecord{}, seed...),
-		tasks:      map[string]func() (string, []apiRecord){},
-		taskStatus: "success",
-		t:          t,
+		zone:        zone,
+		records:     append([]apiRecord{}, seed...),
+		served:      append([]apiRecord{}, seed...),
+		tasks:       map[string]func() (string, []apiRecord){},
+		taskStatus:  "success",
+		serveWrites: true,
+		t:           t,
 	}
 }
 
@@ -73,8 +83,10 @@ func testProvider(m *mockAPI) (*Provider, *httptest.Server) {
 	}
 	client.taskInterval = time.Millisecond
 	client.taskTimeout = time.Second
-	client.verifyTimeout = 3 * time.Second
+	client.verifyTimeout = 4 * time.Second
+	client.verifyInterval = 5 * time.Millisecond
 	client.retryBackoff = time.Millisecond
+	client.lookupTXT = fakeTXT{m: m}
 	return &Provider{APIKey: "test-key", client: client}, srv
 }
 
@@ -142,14 +154,20 @@ func (m *mockAPI) handleDNS(w http.ResponseWriter, r *http.Request) {
 					Fields: in.Fields,
 				})
 			}
+			// The configuration listing reflects the queued write immediately.
+			for _, rec := range added {
+				if !holds(m.records, m.zone, rec.Name, rec.Type, rec.Value) {
+					m.records = append(m.records, rec)
+				}
+			}
 			taskID = m.queueTask(func() (string, []apiRecord) {
 				terminal := m.taskStatus == "" || m.taskStatus == "success"
-				if terminal || m.applyWhilePending {
+				if (terminal || m.applyWhilePending) && m.serveWrites {
 					// The task endpoint may be polled repeatedly; applying must
 					// be idempotent, as it is on the real API.
 					for _, rec := range added {
-						if !holds(m.records, m.zone, rec.Name, rec.Type, rec.Value) {
-							m.records = append(m.records, rec)
+						if !holds(m.served, m.zone, rec.Name, rec.Type, rec.Value) {
+							m.served = append(m.served, rec)
 						}
 					}
 				}
@@ -168,18 +186,19 @@ func (m *mockAPI) handleDNS(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			target := body.Record
+			m.records = dropRecord(m.records, target)
 			taskID = m.queueTask(func() (string, []apiRecord) {
 				terminal := m.taskStatus == "" || m.taskStatus == "success"
 				if terminal || m.applyWhilePending {
-					kept := m.records[:0]
-					for _, rec := range m.records {
+					kept := m.served[:0]
+					for _, rec := range m.served {
 						if strings.EqualFold(rec.Name, target.Name) && strings.EqualFold(rec.Type, target.Type) &&
 							strings.TrimSpace(rec.Value) == strings.TrimSpace(target.Value) {
 							continue
 						}
 						kept = append(kept, rec)
 					}
-					m.records = kept
+					m.served = kept
 				}
 				if terminal {
 					return "success", nil
@@ -246,10 +265,51 @@ func valueFromFields(typ string, fields map[string]any) string {
 	return ""
 }
 
+// snapshot is what the zone's nameservers serve.
 func (m *mockAPI) snapshot() []apiRecord {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return append([]apiRecord{}, m.served...)
+}
+
+// config is DreamHost's configuration listing, which leads the served DNS.
+func (m *mockAPI) config() []apiRecord {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return append([]apiRecord{}, m.records...)
+}
+
+func dropRecord(records []apiRecord, target apiRecordDelete) []apiRecord {
+	kept := records[:0]
+	for _, rec := range records {
+		if strings.EqualFold(rec.Name, target.Name) && strings.EqualFold(rec.Type, target.Type) &&
+			strings.TrimSpace(rec.Value) == strings.TrimSpace(target.Value) {
+			continue
+		}
+		kept = append(kept, rec)
+	}
+	return kept
+}
+
+// fakeTXT answers like the zone's nameservers: only applied writes show up.
+type fakeTXT struct{ m *mockAPI }
+
+func (f fakeTXT) AuthoritativeTXT(_ context.Context, _, name string) ([]string, error) {
+	f.m.mu.Lock()
+	defer f.m.mu.Unlock()
+	var values []string
+	for _, rec := range f.m.served {
+		fq := strings.TrimSuffix(rec.Name, ".")
+		if fq == "@" || fq == "" {
+			fq = f.m.zone
+		} else {
+			fq = fq + "." + f.m.zone
+		}
+		if strings.EqualFold(fq, strings.TrimSuffix(name, ".")) {
+			values = append(values, rec.Value)
+		}
+	}
+	return values, nil
 }
 
 func (m *mockAPI) methodCalls() []string {
@@ -595,9 +655,8 @@ func TestPendingTaskWithNoChangeErrors(t *testing.T) {
 	_, err := p.AppendRecords(context.Background(), "galese.net", []libdns.Record{
 		txt("_acme-challenge", "token"),
 	})
-	if err == nil || !strings.Contains(err.Error(), "still scheduled") ||
-		!strings.Contains(err.Error(), "not present in zone") {
-		t.Fatalf("err = %v, want both the pending task and the missing record", err)
+	if err == nil || !strings.Contains(err.Error(), "not served") {
+		t.Fatalf("err = %v, want a DNS-not-served error", err)
 	}
 }
 
@@ -629,5 +688,64 @@ func TestDefaultTaskTimeoutCoversQueueLag(t *testing.T) {
 	}
 	if client.taskTimeout < 3*time.Minute {
 		t.Errorf("taskTimeout = %s, want minutes to cover DreamHost's queue", client.taskTimeout)
+	}
+}
+
+// A task that reports success without the record ever reaching the
+// nameservers must not be reported as a successful present: LE validates
+// against served DNS, and an early return makes it fail the challenge.
+func TestCreateFailsWhenTaskSucceedsButDNSNeverServes(t *testing.T) {
+	m := newMockAPI(t, "galese.net")
+	m.serveWrites = false
+	p, srv := testProvider(m)
+	defer srv.Close()
+
+	_, err := p.AppendRecords(context.Background(), "galese.net", []libdns.Record{
+		txt("_acme-challenge", "token"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "not served") {
+		t.Fatalf("err = %v, want a DNS-not-served error even though the task succeeded", err)
+	}
+	if len(m.config()) == 0 {
+		t.Errorf("the write should still be queued in DreamHost's configuration")
+	}
+}
+
+// DreamHost lists a queued write in its configuration long before the
+// nameservers answer for it, so AppendRecords must wait for the DNS answer,
+// not the listing.
+func TestAppendWaitsForServedDNSNotConfigListing(t *testing.T) {
+	m := newMockAPI(t, "galese.net")
+	m.pendingPolls = 2 // config listing shows it at once; DNS only after the task runs
+	p, srv := testProvider(m)
+	defer srv.Close()
+	p.client.taskInterval = 20 * time.Millisecond
+	p.client.verifyInterval = 20 * time.Millisecond
+
+	if _, err := p.AppendRecords(context.Background(), "galese.net", []libdns.Record{
+		txt("_acme-challenge", "token"),
+	}); err != nil {
+		t.Fatalf("AppendRecords: %v", err)
+	}
+	if got := m.config(); len(got) != 1 {
+		t.Errorf("config = %+v", got)
+	}
+	if got := m.snapshot(); len(got) != 1 || got[0].Value != "token" {
+		t.Errorf("served DNS = %+v, want the record served", got)
+	}
+}
+
+func TestFQDNRendering(t *testing.T) {
+	cases := []struct{ name, zone, want string }{
+		{"_acme-challenge", "galese.net", "_acme-challenge.galese.net"},
+		{"@", "galese.net", "galese.net"},
+		{"", "galese.net.", "galese.net"},
+		{"_acme-challenge", "galese.net.", "_acme-challenge.galese.net"},
+		{"_acme-challenge.galese.net.", "galese.net", "_acme-challenge.galese.net"},
+	}
+	for _, tc := range cases {
+		if got := fqdn(tc.name, tc.zone); got != tc.want {
+			t.Errorf("fqdn(%q, %q) = %q, want %q", tc.name, tc.zone, got, tc.want)
+		}
 	}
 }

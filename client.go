@@ -42,8 +42,13 @@ const (
 	// served DNS follows the task by ~20 s), and ACME validators query DNS,
 	// so this is the only wait that matters. Kept under Caddy's ~7-minute
 	// solve budget.
-	defaultPresentTimeout  = 5 * time.Minute
+	defaultPresentTimeout  = 4 * time.Minute
 	defaultPresentInterval = 3 * time.Second
+	// defaultSettleDelay is waited after the record is confirmed visible, so a
+	// validator's resolver has to re-fetch it: DreamHost answers these TXT
+	// records with a 60 s TTL, and a resolver that cached the RRset before the
+	// write can keep answering the old one for that long.
+	defaultSettleDelay = 65 * time.Second
 )
 
 // taskPendingError means DreamHost's task had not left the scheduled state
@@ -75,9 +80,12 @@ type client struct {
 	presentTimeout  time.Duration
 	presentInterval time.Duration
 
-	// lookupTXT confirms a presented record is actually served by the zone's
-	// nameservers; DreamHost's task record and its config listing both lag.
-	lookupTXT txtLooker
+	// lookupAuth and lookupPublic confirm a presented record is actually
+	// served: DreamHost's task record and its config listing both lag, and
+	// validators query cached DNS, not the API.
+	lookupAuth   nsTxtLooker
+	lookupPublic publicTxtLooker
+	settleDelay  time.Duration
 }
 
 func newClient(apiKey, baseURL string) (*client, error) {
@@ -90,6 +98,7 @@ func newClient(apiKey, baseURL string) (*client, error) {
 	if _, err := url.Parse(baseURL); err != nil {
 		return nil, fmt.Errorf("dreamhost: bad API base URL %q: %w", baseURL, err)
 	}
+	resolver := newDNSResolver()
 	return &client{
 		apiKey:         strings.TrimSpace(apiKey),
 		baseURL:        strings.TrimRight(baseURL, "/"),
@@ -103,7 +112,9 @@ func newClient(apiKey, baseURL string) (*client, error) {
 
 		presentTimeout:  defaultPresentTimeout,
 		presentInterval: defaultPresentInterval,
-		lookupTXT:       newAuthoritativeResolver(),
+		settleDelay:     defaultSettleDelay,
+		lookupAuth:      resolver,
+		lookupPublic:    resolver,
 	}, nil
 }
 
@@ -199,8 +210,9 @@ func (c *client) createRecords(ctx context.Context, zone string, recs []apiRecor
 	return c.waitForServed(ctx, zone, recs, task)
 }
 
-// waitForServed polls the zone's authoritative nameservers until every written
-// record is answered there.
+// waitForServed polls DNS until every written record is visible where an ACME
+// validator would look: on every nameserver of the zone, and through at least
+// one public recursive resolver. Then it waits out the record TTL.
 func (c *client) waitForServed(ctx context.Context, zone string, recs []apiRecordInput, task apiTask) error {
 	want := make(map[string]string, len(recs))
 	for _, rec := range recs {
@@ -223,32 +235,21 @@ func (c *client) waitForServed(ctx context.Context, zone string, recs []apiRecor
 	deadline := time.Now().Add(c.presentTimeout)
 
 	for {
-		var missing []string
-		var lastLookupErr error
-		seen := map[string][]string{}
-		for name, value := range want {
-			values, err := c.lookupTXT.AuthoritativeTXT(ctx, trimmedZone, name)
-			if err != nil {
-				lastLookupErr = err
-				missing = append(missing, name)
-				continue
-			}
-			if !servesValue(values, value) {
-				missing = append(missing, name)
-				seen[name] = values
-			}
-		}
+		missing, detail := c.checkServed(ctx, trimmedZone, want)
 		if len(missing) == 0 {
+			if c.settleDelay > 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(c.settleDelay):
+				}
+			}
 			return nil
 		}
 
 		if time.Now().After(deadline) {
-			if lastLookupErr != nil {
-				return fmt.Errorf("dreamhost: %v not confirmed in DNS for zone %q within %s: %w",
-					missing, trimmedZone, c.presentTimeout, lastLookupErr)
-			}
-			return fmt.Errorf("dreamhost: %v not served by zone %q within %s (authoritative answers: %v; task %s last %s)",
-				missing, trimmedZone, c.presentTimeout, seen, taskID, taskStatus)
+			return fmt.Errorf("dreamhost: %v not visible in DNS for zone %q within %s (%s; task %s last %s)",
+				missing, trimmedZone, c.presentTimeout, detail, taskID, taskStatus)
 		}
 
 		// The task is only useful as an early failure signal.
@@ -258,7 +259,7 @@ func (c *client) waitForServed(ctx context.Context, zone string, recs []apiRecor
 				taskStatus = current.Status
 				switch current.Status {
 				case "failure", "died", "killed", "canceled":
-					return fmt.Errorf("dreamhost: task %s ended as %s; %v were never served by zone %q",
+					return fmt.Errorf("dreamhost: task %s ended as %s; %v were never visible in DNS for zone %q",
 						taskID, current.Status, missing, trimmedZone)
 				}
 			}
@@ -270,6 +271,57 @@ func (c *client) waitForServed(ctx context.Context, zone string, recs []apiRecor
 		case <-time.After(c.presentInterval):
 		}
 	}
+}
+
+// checkServed reports which records are not yet visible everywhere they need
+// to be, with a description of what each server actually answered.
+func (c *client) checkServed(ctx context.Context, zone string, want map[string]string) ([]string, string) {
+	var (
+		missing []string
+		detail  strings.Builder
+	)
+	for name, value := range want {
+		byNS, err := c.lookupAuth.TXTByNS(ctx, zone, name)
+		if err != nil {
+			missing = append(missing, name)
+			fmt.Fprintf(&detail, "%s: authoritative lookup failed (%v); ", name, err)
+			continue
+		}
+		var lagging []string
+		for server, values := range byNS {
+			if !servesValue(values, value) {
+				lagging = append(lagging, fmt.Sprintf("%s=%v", server, values))
+			}
+		}
+		if len(lagging) > 0 {
+			missing = append(missing, name)
+			fmt.Fprintf(&detail, "%s: nameservers not serving it: %s; ", name, strings.Join(lagging, " "))
+			continue
+		}
+
+		byResolver, err := c.lookupPublic.TXTViaResolvers(ctx, name)
+		if err != nil {
+			missing = append(missing, name)
+			fmt.Fprintf(&detail, "%s: public lookup failed (%v); ", name, err)
+			continue
+		}
+		var (
+			seen  bool
+			blind []string
+		)
+		for resolver, values := range byResolver {
+			if servesValue(values, value) {
+				seen = true
+			} else {
+				blind = append(blind, fmt.Sprintf("%s=%v", resolver, values))
+			}
+		}
+		if !seen {
+			missing = append(missing, name)
+			fmt.Fprintf(&detail, "%s: no public resolver serving it: %s; ", name, strings.Join(blind, " "))
+		}
+	}
+	return missing, detail.String()
 }
 
 func servesValue(values []string, want string) bool {

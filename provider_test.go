@@ -46,6 +46,11 @@ type mockAPI struct {
 	// serveWrites=false models a write the task reports as successful but that
 	// never reaches the nameservers.
 	serveWrites bool
+	// laggingNS / publicBlind name servers that keep answering the old set;
+	// staleValues is what they answer.
+	laggingNS   map[string]bool
+	publicBlind map[string]bool
+	staleValues []string
 	// pendingPolls keeps a task "scheduled" for that many status polls, the
 	// way the live API did for ~3 minutes before applying a write.
 	pendingPolls     int
@@ -88,7 +93,9 @@ func testProvider(m *mockAPI) (*Provider, *httptest.Server) {
 	client.presentTimeout = 6 * time.Second
 	client.presentInterval = 5 * time.Millisecond
 	client.retryBackoff = time.Millisecond
-	client.lookupTXT = fakeTXT{m: m}
+	client.lookupAuth = fakeAuth{m: m}
+	client.lookupPublic = fakePublic{m: m}
+	client.settleDelay = 0
 	return &Provider{APIKey: "test-key", client: client}, srv
 }
 
@@ -293,25 +300,55 @@ func dropRecord(records []apiRecord, target apiRecordDelete) []apiRecord {
 	return kept
 }
 
-// fakeTXT answers like the zone's nameservers: only applied writes show up.
-type fakeTXT struct{ m *mockAPI }
-
-func (f fakeTXT) AuthoritativeTXT(_ context.Context, _, name string) ([]string, error) {
-	f.m.mu.Lock()
-	defer f.m.mu.Unlock()
+// servedValues is what the mock's applied set says for name.
+func (m *mockAPI) servedValues(_, name string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var values []string
-	for _, rec := range f.m.served {
+	for _, rec := range m.served {
 		fq := strings.TrimSuffix(rec.Name, ".")
 		if fq == "@" || fq == "" {
-			fq = f.m.zone
+			fq = m.zone
 		} else {
-			fq = fq + "." + f.m.zone
+			fq = fq + "." + m.zone
 		}
 		if strings.EqualFold(fq, strings.TrimSuffix(name, ".")) {
 			values = append(values, rec.Value)
 		}
 	}
-	return values, nil
+	return values
+}
+
+// fakeAuth answers per nameserver. laggingNS models a secondary that has not
+// received the zone change yet, which is why one agreeing nameserver is not
+// enough proof.
+type fakeAuth struct{ m *mockAPI }
+
+func (f fakeAuth) TXTByNS(_ context.Context, zone, name string) (map[string][]string, error) {
+	answers := map[string][]string{}
+	for _, ns := range []string{"ns1.dreamhost.com", "ns2.dreamhost.com", "ns3.dreamhost.com"} {
+		if f.m.laggingNS[ns] {
+			answers[ns] = f.m.staleValues
+			continue
+		}
+		answers[ns] = f.m.servedValues(zone, name)
+	}
+	return answers, nil
+}
+
+// fakePublic models public recursive resolvers, caches included.
+type fakePublic struct{ m *mockAPI }
+
+func (f fakePublic) TXTViaResolvers(_ context.Context, name string) (map[string][]string, error) {
+	answers := map[string][]string{}
+	for _, resolver := range []string{"1.1.1.1:53", "8.8.8.8:53"} {
+		if f.m.publicBlind[resolver] {
+			answers[resolver] = f.m.staleValues
+			continue
+		}
+		answers[resolver] = f.m.servedValues(f.m.zone, name)
+	}
+	return answers, nil
 }
 
 func (m *mockAPI) methodCalls() []string {
@@ -657,8 +694,8 @@ func TestPendingTaskWithNoChangeErrors(t *testing.T) {
 	_, err := p.AppendRecords(context.Background(), "galese.net", []libdns.Record{
 		txt("_acme-challenge", "token"),
 	})
-	if err == nil || !strings.Contains(err.Error(), "not served") {
-		t.Fatalf("err = %v, want a DNS-not-served error", err)
+	if err == nil || !strings.Contains(err.Error(), "not visible in DNS") {
+		t.Fatalf("err = %v, want a DNS-visibility error", err)
 	}
 }
 
@@ -693,6 +730,9 @@ func TestDefaultPresentWindowCoversQueueLag(t *testing.T) {
 	if client.presentTimeout < 3*time.Minute {
 		t.Errorf("presentTimeout = %s, want minutes to cover DreamHost's variable queue", client.presentTimeout)
 	}
+	if client.settleDelay < time.Minute {
+		t.Errorf("settleDelay = %s, must cover the zone record TTL (60 s at DreamHost)", client.settleDelay)
+	}
 	if client.presentTimeout > 6*time.Minute {
 		t.Errorf("presentTimeout = %s, must stay inside Caddy's solve budget", client.presentTimeout)
 	}
@@ -710,8 +750,8 @@ func TestCreateFailsWhenTaskSucceedsButDNSNeverServes(t *testing.T) {
 	_, err := p.AppendRecords(context.Background(), "galese.net", []libdns.Record{
 		txt("_acme-challenge", "token"),
 	})
-	if err == nil || !strings.Contains(err.Error(), "not served") {
-		t.Fatalf("err = %v, want a DNS-not-served error even though the task succeeded", err)
+	if err == nil || !strings.Contains(err.Error(), "not visible in DNS") {
+		t.Fatalf("err = %v, want a DNS-visibility error even though the task succeeded", err)
 	}
 	if len(m.config()) == 0 {
 		t.Errorf("the write should still be queued in DreamHost's configuration")
@@ -754,5 +794,42 @@ func TestFQDNRendering(t *testing.T) {
 		if got := fqdn(tc.name, tc.zone); got != tc.want {
 			t.Errorf("fqdn(%q, %q) = %q, want %q", tc.name, tc.zone, got, tc.want)
 		}
+	}
+}
+
+// One nameserver serving the new value is not enough: Let's Encrypt resolves
+// through its own resolvers, which may land on a secondary that has not taken
+// the change, and validation then fails with the old value.
+func TestAppendRequiresEveryNameserver(t *testing.T) {
+	m := newMockAPI(t, "galese.net")
+	m.laggingNS = map[string]bool{"ns3.dreamhost.com": true}
+	m.staleValues = []string{"old-value"}
+	p, srv := testProvider(m)
+	defer srv.Close()
+	p.client.presentTimeout = 2 * time.Second
+
+	_, err := p.AppendRecords(context.Background(), "galese.net", []libdns.Record{
+		txt("_acme-challenge", "new-value"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "ns3.dreamhost.com") {
+		t.Fatalf("err = %v, want it to name the nameserver that never served the record", err)
+	}
+}
+
+// A record visible on the authoritative servers but not yet through public
+// resolvers (cache TTL) must not be presented as ready either.
+func TestAppendRequiresPublicResolverView(t *testing.T) {
+	m := newMockAPI(t, "galese.net")
+	m.publicBlind = map[string]bool{"1.1.1.1:53": true, "8.8.8.8:53": true}
+	m.staleValues = []string{"old-value"}
+	p, srv := testProvider(m)
+	defer srv.Close()
+	p.client.presentTimeout = 2 * time.Second
+
+	_, err := p.AppendRecords(context.Background(), "galese.net", []libdns.Record{
+		txt("_acme-challenge", "new-value"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "no public resolver serving it") {
+		t.Fatalf("err = %v, want a public-resolver error", err)
 	}
 }

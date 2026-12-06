@@ -38,8 +38,11 @@ type mockAPI struct {
 	// applyWhilePending reproduces the live API: the change lands in the zone
 	// while the task keeps reporting "scheduled".
 	applyWhilePending bool
-	deleteSingleOnly  bool
-	t                 *testing.T
+	// pendingPolls keeps a task "scheduled" for that many status polls, the
+	// way the live API did for ~3 minutes before applying a write.
+	pendingPolls     int
+	deleteSingleOnly bool
+	t                *testing.T
 }
 
 func newMockAPI(t *testing.T, zone string, seed ...apiRecord) *mockAPI {
@@ -213,7 +216,14 @@ func (m *mockAPI) handleTask(w http.ResponseWriter, r *http.Request) {
 func (m *mockAPI) queueTask(run func() (string, []apiRecord)) string {
 	m.nextTask++
 	id := fmt.Sprintf("%d", m.nextTask)
-	m.tasks[id] = run
+	polls := 0
+	m.tasks[id] = func() (string, []apiRecord) {
+		polls++
+		if m.pendingPolls > 0 && polls <= m.pendingPolls {
+			return "scheduled", nil
+		}
+		return run()
+	}
 	return id
 }
 
@@ -588,5 +598,36 @@ func TestPendingTaskWithNoChangeErrors(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "still scheduled") ||
 		!strings.Contains(err.Error(), "not present in zone") {
 		t.Fatalf("err = %v, want both the pending task and the missing record", err)
+	}
+}
+
+// The live API kept a write task "scheduled" for ~3 minutes (created
+// 19:50:21, completed 19:53:29 on 2026-12-06) and only put the record in DNS
+// when the task ran, so a slow task must be waited out, not abandoned.
+func TestSlowTaskIsWaitedOut(t *testing.T) {
+	m := newMockAPI(t, "galese.net")
+	m.pendingPolls = 3
+	p, srv := testProvider(m)
+	defer srv.Close()
+	p.client.taskInterval = 50 * time.Millisecond
+	p.client.taskTimeout = 3 * time.Second
+
+	if _, err := p.AppendRecords(context.Background(), "galese.net", []libdns.Record{
+		txt("_acme-challenge", "token"),
+	}); err != nil {
+		t.Fatalf("AppendRecords with a slow task: %v", err)
+	}
+	if got := m.snapshot(); len(got) != 1 {
+		t.Errorf("zone = %+v, want the record applied", got)
+	}
+}
+
+func TestDefaultTaskTimeoutCoversQueueLag(t *testing.T) {
+	client, err := newClient("key", "http://127.0.0.1:1")
+	if err != nil {
+		t.Fatalf("newClient: %v", err)
+	}
+	if client.taskTimeout < 3*time.Minute {
+		t.Errorf("taskTimeout = %s, want minutes to cover DreamHost's queue", client.taskTimeout)
 	}
 }

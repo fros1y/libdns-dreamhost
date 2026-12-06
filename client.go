@@ -25,7 +25,12 @@ const defaultBaseURL = "https://api.dreamhost.com/v1"
 const (
 	defaultAttempts     = 3
 	defaultRetryBackoff = 500 * time.Millisecond
-	defaultTaskTimeout  = 45 * time.Second
+	// defaultTaskTimeout is generous on purpose: measured 2026-12-06 against
+	// the live API, a DNS write task stayed "scheduled" for ~3 minutes
+	// (created 19:50:21, completed 19:53:29) and the record only appeared in
+	// the zone's DNS once the task ran. Returning early makes an ACME solver
+	// give up on propagation, so wait for the task.
+	defaultTaskTimeout  = 5 * time.Minute
 	defaultTaskInterval = 2 * time.Second
 	defaultVerifyWindow = 20 * time.Second
 )
